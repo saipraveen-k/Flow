@@ -2,7 +2,6 @@ package com.flowos.app.planner
 
 import com.flowos.app.domain.model.CalendarEventModel
 import java.time.LocalDate
-import java.time.LocalDateTime
 import java.time.ZoneId
 
 class RoutineEngine(private val routineDao: RoutineDao? = null) {
@@ -61,41 +60,34 @@ class RoutineEngine(private val routineDao: RoutineDao? = null) {
     }
 
     /**
-     * Calculates available uncommitted focus minutes for a given day by deducting fixed routine blocks
-     * and external calendar events without silently overwriting either source.
+     * Calculates the minutes of a day that no fixed routine block and no calendar event takes up.
+     *
+     * Time covered twice, such as a lecture that is also in the calendar, counts once. All-day events
+     * are left out: a birthday or public holiday does not fill all 24 hours.
      */
     fun calculateAvailableFocusMinutes(
         date: LocalDate,
         routineBlocks: List<RoutineBlockEntity>,
         calendarEvents: List<CalendarEventModel>
     ): Int {
-        val totalMinutesInDay = 24 * 60
-        var committedMinutes = 0
+        val dayStart = millisAt(date, 0, 0)
+        val dayEnd = millisAt(date.plusDays(1), 0, 0)
 
-        val zoneId = ZoneId.systemDefault()
-        val dayStartEpoch = date.atStartOfDay(zoneId).toEpochSecond() * 1000
-        val dayEndEpoch = date.plusDays(1).atStartOfDay(zoneId).toEpochSecond() * 1000
+        val busy = routineBlocks
+            .filter { it.isFixed || it.blockType == RoutineBlockType.SLEEP || it.blockType == RoutineBlockType.TRAVEL }
+            .flatMap { spansTouching(date, it) }
+            .plus(calendarEvents.filterNot { it.allDay }.map { TimeSpan(it.beginMillis, it.endMillis) })
+            .map { TimeSpan(it.start.coerceAtLeast(dayStart), it.end.coerceAtMost(dayEnd)) }
+            .filter { it.end > it.start }
+            .sortedBy { it.start }
 
-        for (block in routineBlocks) {
-            val startMin = block.startHour * 60 + block.startMinute
-            var endMin = block.endHour * 60 + block.endMinute
-            if (endMin <= startMin) endMin += 24 * 60 // spans overnight
-            val duration = (endMin - startMin).coerceAtLeast(0)
-            if (block.isFixed || block.blockType == RoutineBlockType.SLEEP || block.blockType == RoutineBlockType.TRAVEL) {
-                committedMinutes += duration
-            }
+        var busyMillis = 0L
+        var coveredUntil = dayStart
+        for (span in busy) {
+            busyMillis += (span.end - maxOf(span.start, coveredUntil)).coerceAtLeast(0)
+            coveredUntil = maxOf(coveredUntil, span.end)
         }
-
-        for (event in calendarEvents) {
-            val clampedStart = event.beginMillis.coerceAtLeast(dayStartEpoch)
-            val clampedEnd = event.endMillis.coerceAtMost(dayEndEpoch)
-            if (clampedEnd > clampedStart) {
-                val durationMin = ((clampedEnd - clampedStart) / 60_000).toInt()
-                committedMinutes += durationMin
-            }
-        }
-
-        return (totalMinutesInDay - committedMinutes).coerceAtLeast(0)
+        return ((dayEnd - dayStart - busyMillis) / 60_000).toInt()
     }
 
     /**
@@ -106,30 +98,45 @@ class RoutineEngine(private val routineDao: RoutineDao? = null) {
         routineBlocks: List<RoutineBlockEntity>,
         calendarEvents: List<CalendarEventModel>
     ): List<RoutineConflict> {
-        val conflicts = mutableListOf<RoutineConflict>()
-        val zoneId = ZoneId.systemDefault()
-
-        for (block in routineBlocks) {
-            val blockStart = LocalDateTime.of(date.year, date.monthValue, date.dayOfMonth, block.startHour, block.startMinute)
-                .atZone(zoneId).toEpochSecond() * 1000
-            val blockEnd = LocalDateTime.of(date.year, date.monthValue, date.dayOfMonth, block.endHour, block.endMinute)
-                .atZone(zoneId).toEpochSecond() * 1000
-
-            for (event in calendarEvents) {
-                val hasOverlap = (event.beginMillis < blockEnd) && (event.endMillis > blockStart)
-                if (hasOverlap) {
-                    conflicts.add(
+        val timedEvents = calendarEvents.filterNot { it.allDay }
+        return routineBlocks.flatMap { block ->
+            spansTouching(date, block).flatMap { span ->
+                timedEvents
+                    .filter { it.beginMillis < span.end && it.endMillis > span.start }
+                    .map { event ->
                         RoutineConflict(
                             routineBlockTitle = block.title,
                             calendarEventTitle = event.title,
-                            startTimeEpochMillis = maxOf(blockStart, event.beginMillis),
-                            endTimeEpochMillis = minOf(blockEnd, event.endMillis),
+                            startTimeEpochMillis = maxOf(span.start, event.beginMillis),
+                            endTimeEpochMillis = minOf(span.end, event.endMillis),
                             resolutionSuggestion = "Propose moving flexible task block or adjusting routine duration."
                         )
-                    )
-                }
+                    }
             }
         }
-        return conflicts
     }
+
+    private data class TimeSpan(val start: Long, val end: Long)
+
+    /**
+     * When a block happens on [date]. A block that runs past midnight, such as sleep from 23:00 to 05:00,
+     * touches the day twice: the end of last night's and the start of tonight's.
+     */
+    private fun spansTouching(date: LocalDate, block: RoutineBlockEntity): List<TimeSpan> {
+        fun startOn(day: LocalDate) = millisAt(day, block.startHour, block.startMinute)
+        fun endOn(day: LocalDate) = millisAt(day, block.endHour, block.endMinute)
+
+        val crossesMidnight = block.endHour * 60 + block.endMinute <= block.startHour * 60 + block.startMinute
+        return if (crossesMidnight) {
+            listOf(
+                TimeSpan(startOn(date.minusDays(1)), endOn(date)),
+                TimeSpan(startOn(date), endOn(date.plusDays(1)))
+            )
+        } else {
+            listOf(TimeSpan(startOn(date), endOn(date)))
+        }
+    }
+
+    private fun millisAt(date: LocalDate, hour: Int, minute: Int): Long =
+        date.atTime(hour, minute).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
 }
