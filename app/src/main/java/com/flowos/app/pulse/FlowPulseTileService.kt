@@ -1,5 +1,6 @@
 package com.flowos.app.pulse
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.Intent
 import android.os.Build
@@ -55,6 +56,8 @@ class FlowPulseTileService : TileService() {
         }
     }
 
+    // Lint does not see that the older call runs only below Android 14.
+    @SuppressLint("StartActivityAndCollapseDeprecated")
     override fun onClick() {
         val intent = Intent(this, MainActivity::class.java).apply {
             action = "com.flowos.app.ACTION_FLOW_PULSE"
